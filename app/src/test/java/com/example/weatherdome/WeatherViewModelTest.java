@@ -23,6 +23,7 @@ import static org.junit.Assert.*;
 public class WeatherViewModelTest {
     private final CountingService service = new CountingService();
     private WeatherViewModel viewModel;
+    private final ManualAdvice advice = new ManualAdvice();
 
     @Before
     public void setUp() {
@@ -31,7 +32,7 @@ public class WeatherViewModelTest {
             @Override public void postToMainThread(Runnable runnable) { runnable.run(); }
             @Override public boolean isMainThread() { return true; }
         });
-        viewModel = new WeatherViewModel(new WeatherRepository(service));
+        viewModel = new WeatherViewModel(new WeatherRepository(service), advice);
     }
 
     @After
@@ -138,6 +139,112 @@ public class WeatherViewModelTest {
         location.id = "city-id";
         response.location = Collections.singletonList(location);
         service.cities.get(index).respond(response);
+    }
+
+    private void succeedWeather() {
+        viewModel.loadWeather("南宁");
+        respondCity(0);
+        WeatherResponse response = new WeatherResponse();
+        response.now = new WeatherResponse.NowData();
+        response.now.temp = "26";
+        response.now.text = "多云";
+        service.weathers.get(0).respond(response);
+    }
+
+    @Test public void advice_requiresSuccessfulWeather() {
+        viewModel.generateAdvice();
+        viewModel.loadWeather("南宁");
+        viewModel.generateAdvice();
+        assertTrue(advice.callbacks.isEmpty());
+    }
+
+    @Test public void advice_newGenerationIgnoresOldChunksAndCompletion() {
+        succeedWeather();
+        viewModel.generateAdvice();
+        AdviceRepository.Callback a = advice.callbacks.get(0);
+        a.onChunk("旧");
+        viewModel.generateAdvice();
+        AdviceRepository.Callback b = advice.callbacks.get(1);
+        b.onChunk("新");
+        a.onChunk("过期");
+        a.onComplete();
+        assertEquals("新", viewModel.getAdviceState().getValue().text);
+        assertEquals(AdviceUiState.Status.GENERATING, viewModel.getAdviceState().getValue().status);
+        b.onComplete();
+        assertEquals(AdviceUiState.Status.COMPLETE, viewModel.getAdviceState().getValue().status);
+    }
+
+    @Test public void advice_stopPreservesTextAndBlocksLateCallbacks() {
+        succeedWeather();
+        viewModel.generateAdvice();
+        AdviceRepository.Callback callback = advice.callbacks.get(0);
+        callback.onChunk("部分内容");
+        int canceled = advice.cancellations;
+        viewModel.stopAdvice();
+        callback.onChunk("迟到");
+        callback.onComplete();
+        assertTrue(advice.cancellations > canceled);
+        assertEquals("部分内容", viewModel.getAdviceState().getValue().text);
+        assertEquals(AdviceUiState.Status.STOPPED, viewModel.getAdviceState().getValue().status);
+    }
+
+    @Test public void advice_errorPreservesPartialTextAndRetryClearsIt() {
+        succeedWeather();
+        viewModel.generateAdvice();
+        AdviceRepository.Callback callback = advice.callbacks.get(0);
+        callback.onChunk("部分内容");
+        callback.onError("连接中断");
+        assertEquals(AdviceUiState.Status.ERROR, viewModel.getAdviceState().getValue().status);
+        assertEquals("部分内容", viewModel.getAdviceState().getValue().text);
+        assertEquals("连接中断", viewModel.getAdviceState().getValue().error);
+        viewModel.generateAdvice();
+        callback.onError("旧错误");
+        assertEquals(AdviceUiState.Status.GENERATING, viewModel.getAdviceState().getValue().status);
+        assertEquals("", viewModel.getAdviceState().getValue().text);
+    }
+
+    @Test public void advice_switchingModeCancelsAndUsesSelectedRepository() {
+        ManualAdvice real = new ManualAdvice();
+        viewModel = new WeatherViewModel(new WeatherRepository(service), advice, real);
+        succeedWeather();
+        viewModel.generateAdvice();
+        AdviceRepository.Callback old = advice.callbacks.get(0);
+        viewModel.setUseDeepSeek(true);
+        old.onChunk("旧模式");
+        assertEquals("", viewModel.getAdviceState().getValue().text);
+        viewModel.generateAdvice();
+        assertEquals(1, real.callbacks.size());
+        real.callbacks.get(0).onChunk("真实流");
+        assertEquals("真实流", viewModel.getAdviceState().getValue().text);
+        assertTrue(advice.cancellations > 0);
+    }
+
+    @Test public void advice_weatherRefreshClearsAndCancelsStream() {
+        succeedWeather();
+        viewModel.generateAdvice();
+        AdviceRepository.Callback callback = advice.callbacks.get(0);
+        viewModel.loadWeather("上海");
+        callback.onChunk("旧城市");
+        assertEquals("", viewModel.getAdviceState().getValue().text);
+        assertEquals(AdviceUiState.Status.IDLE, viewModel.getAdviceState().getValue().status);
+    }
+
+    @Test public void advice_clearingViewModelCancelsStream() {
+        succeedWeather();
+        viewModel.generateAdvice();
+        viewModel.onCleared();
+        advice.callbacks.get(0).onChunk("迟到");
+        assertEquals(AdviceUiState.Status.STOPPED, viewModel.getAdviceState().getValue().status);
+        assertEquals("", viewModel.getAdviceState().getValue().text);
+    }
+
+    private static class ManualAdvice extends AdviceRepository {
+        final List<Callback> callbacks = new ArrayList<>();
+        int cancellations;
+        @Override public void generate(String city, String temp, String weather, Callback callback) {
+            callbacks.add(callback);
+        }
+        @Override public void cancel() { cancellations++; }
     }
 
     private void assertCounts(int cities, int weathers) {

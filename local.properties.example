@@ -1,0 +1,5 @@
+# Copy the relevant entries into local.properties. Never commit real keys.
+sdk.dir=C:/Users/YOUR_USER/AppData/Local/Android/Sdk
+QWEATHER_API_KEY=
+# Optional: required only when selecting DeepSeek in the weather screen.
+DEEPSEEK_API_KEY=
